@@ -1,0 +1,22 @@
+import 'dotenv/config';
+import Fastify from 'fastify';
+import cors from '@fastify/cors';
+import pg from 'pg';
+import {google} from 'googleapis';
+
+const app=Fastify({logger:true});
+await app.register(cors,{origin:process.env.APP_ORIGIN||true});
+const pool=process.env.DATABASE_URL?new pg.Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.PGSSLMODE==='require'?{rejectUnauthorized:false}:undefined}):null;
+const oauth=process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET?new google.auth.OAuth2(process.env.GOOGLE_CLIENT_ID,process.env.GOOGLE_CLIENT_SECRET,process.env.GOOGLE_REDIRECT_URI):null;
+const scopes=['https://www.googleapis.com/auth/gmail.readonly','https://www.googleapis.com/auth/gmail.modify','https://www.googleapis.com/auth/gmail.compose','https://www.googleapis.com/auth/calendar.events'];
+const demo=[{id:'demo-1',from:'Marina Costa <marina@studioforma.com>',subject:'Podemos fechar o horário da reunião?',snippet:'Você consegue conversar amanhã às 10h?',category:'urgent',summary:'Marina quer confirmar uma reunião amanhã às 10h.',draft:'Oi, Marina! Amanhã às 10h funciona para mim. Pode enviar o convite do Google Meet.'}];
+const classify=(mail)=>{const s=`${mail.subject||''} ${mail.snippet||''}`.toLowerCase();if(/unsubscribe|newsletter|resumo semanal|ofertas|promoção/.test(s))return'newsletter';if(/fatura|nota fiscal|vencimento|pagamento|cobrança/.test(s))return'billing';if(/reunião|urgente|hoje|amanhã|prazo|confirmar/.test(s))return'urgent';if(/spam|oferta|desconto|ganhe/.test(s))return'spam';return'reply'};
+app.get('/health',async()=>({ok:true,service:'ara-520-api',database:!!pool}));
+app.get('/api/auth/google',async(_,reply)=>{if(!oauth)return reply.code(503).send({error:'Configure GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET'});return{url:oauth.generateAuthUrl({access_type:'offline',prompt:'consent',scope:scopes})}});
+app.get('/api/auth/google/callback',async(req,reply)=>{if(!oauth)return reply.code(503).send({error:'OAuth não configurado'});try{const{tokens}=await oauth.getToken(req.query.code);if(pool&&tokens.refresh_token){await pool.query('INSERT INTO google_credentials(user_id,refresh_token) VALUES($1,$2) ON CONFLICT(user_id) DO UPDATE SET refresh_token=EXCLUDED.refresh_token,updated_at=now()',['local-user',tokens.refresh_token])}return reply.redirect((process.env.APP_ORIGIN||'http://localhost:5173')+'/?connected=google')}catch(e){req.log.error(e);return reply.code(400).send({error:'Não foi possível concluir a autorização'})}});
+app.get('/api/emails',async(req)=>{const limit=Math.min(Number(req.query.limit)||25,100);if(!pool)return{mode:'demo',items:demo};const r=await pool.query('SELECT id,from_email AS "from",subject,snippet,category,summary,created_at FROM email_cache ORDER BY created_at DESC LIMIT $1',[limit]);return{mode:'connected',items:r.rows}});
+app.post('/api/classify',async(req,reply)=>{const mails=req.body?.emails;if(!Array.isArray(mails)||mails.length>100)return reply.code(400).send({error:'Envie uma lista de até 100 e-mails'});return{items:mails.map(m=>({id:m.id,category:classify(m),needs_review:true}))}});
+app.post('/api/decisions',async(req,reply)=>{const{emailId,decision,replyText}=req.body||{};if(!emailId||!['send_as_is','edit_and_send','ignore','archive','snooze'].includes(decision))return reply.code(400).send({error:'Decisão inválida'});if(pool)await pool.query('INSERT INTO decisions(user_id,email_id,decision,reply_text) VALUES($1,$2,$3,$4)',['local-user',emailId,decision,replyText||null]);return{saved:true,learned:true}});
+app.post('/api/calendar/drafts',async(req,reply)=>{const{title,start,end,attendees=[]}=req.body||{};if(!title||!start)return reply.code(400).send({error:'Título e início são obrigatórios'});return{status:'draft',event:{summary:title,start:{dateTime:start},end:end?{dateTime:end}:undefined,attendees:attendees.map(email=>({email}))},message:'Evento preparado para revisão antes de criar no Calendar'}});
+app.get('/api/briefing',async()=>({generatedAt:new Date().toISOString(),minutes:5,headline:'Seu inbox está sob controle.',highlights:['Revise os e-mails urgentes','Confira cobranças com vencimento próximo','Veja respostas sugeridas antes de enviar'],requiresApproval:true}));
+const port=Number(process.env.PORT)||8787;await app.listen({port,host:'0.0.0.0'});
